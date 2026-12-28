@@ -113,20 +113,72 @@ RENDER_TOKEN = os.environ.get("RENDER_SHARED_TOKEN")  # optional simple auth
 
 _playwright = None
 _browser = None
+_browser_lock = asyncio.Lock()
+# One Chromium page at a time: several drafts tapped back-to-back in Telegram
+# arrive within the same second, and parallel pages can exhaust the 512MB instance.
+_page_slot = asyncio.Semaphore(1)
+
+
+async def _ensure_browser(force: bool = False):
+    """Return a live Chromium, relaunching it if it has died.
+
+    Chromium used to be launched once at startup only. When it crashed, every
+    render returned 500 until the next restart while /health still said ok
+    (outage found 28 Dec 2026).
+    """
+    global _playwright, _browser
+    async with _browser_lock:
+        if _browser is not None and _browser.is_connected() and not force:
+            return _browser
+        print(f"[nvr {BUILD_VERSION}] (re)launching chromium", file=sys.stderr, flush=True)
+        for obj, method in ((_browser, "close"), (_playwright, "stop")):
+            if obj is not None:
+                try:
+                    await asyncio.wait_for(getattr(obj, method)(), timeout=5)
+                except Exception:
+                    pass
+        _browser = None
+        _playwright = await async_playwright().start()
+        _browser = await _playwright.chromium.launch(
+            args=["--no-sandbox", "--disable-dev-shm-usage"]
+        )
+        return _browser
+
+
+async def _screenshot_html(html: str, width: int, height: int, **shot) -> bytes:
+    """Render HTML to a PNG; on a browser failure relaunch Chromium and retry once."""
+    async with _page_slot:
+        for attempt in (1, 2):
+            page = None
+            try:
+                browser = await _ensure_browser(force=attempt == 2)
+                page = await browser.new_page(viewport={"width": width, "height": height})
+                await page.set_content(html, wait_until="networkidle", timeout=20000)
+                return await page.screenshot(type="png", **shot)
+            except Exception as exc:
+                print(f"[nvr {BUILD_VERSION}] screenshot attempt {attempt} failed: {exc!r}",
+                      file=sys.stderr, flush=True)
+                if attempt == 2:
+                    raise HTTPException(status_code=503, detail=f"stage=chromium {str(exc)[:300]}")
+            finally:
+                if page is not None:
+                    try:
+                        await asyncio.wait_for(page.close(), timeout=5)
+                    except Exception:
+                        pass
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _playwright, _browser
     print(f"[nvr {BUILD_VERSION}] starting up", file=sys.stderr, flush=True)
-    _playwright = await async_playwright().start()
-    _browser = await _playwright.chromium.launch(
-        args=["--no-sandbox", "--disable-dev-shm-usage"]
-    )
+    await _ensure_browser()
     print(f"[nvr {BUILD_VERSION}] chromium launched, ready", file=sys.stderr, flush=True)
     yield
-    await _browser.close()
-    await _playwright.stop()
+    try:
+        await _browser.close()
+        await _playwright.stop()
+    except Exception:
+        pass
 
 
 app = FastAPI(lifespan=lifespan)
@@ -250,7 +302,13 @@ async def _probe(path: str) -> dict:
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "build": BUILD_VERSION}
+    # Reports (and repairs) the state of Chromium, not just of the web server:
+    # a non-200 here makes Render restart the instance.
+    try:
+        await asyncio.wait_for(_ensure_browser(), timeout=20)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"chromium unavailable: {str(exc)[:200]}")
+    return {"ok": True, "browser": True, "build": BUILD_VERSION}
 
 
 # STRICT RULE (Ahmed, 17 Nov 2026): photos of heads of state, royals, ministers and other VIPs
@@ -295,12 +353,7 @@ async def render(req: RenderRequest):
         date_text=req.date_text or default_date_text(),
     )
 
-    page = await _browser.new_page(viewport={"width": 1080, "height": 1080})
-    try:
-        await page.set_content(html, wait_until="networkidle", timeout=20000)
-        png_bytes = await page.screenshot(type="png")
-    finally:
-        await page.close()
+    png_bytes = await _screenshot_html(html, 1080, 1080)
 
     headers = {}
     if req.file_name:
@@ -389,14 +442,9 @@ async def render_video(req: VideoRenderRequest):
             source=req.source,
             date_text=req.date_text or default_date_text(),
         )
-        page = await _browser.new_page(
-            viewport={"width": VIDEO_CANVAS_W, "height": VIDEO_CANVAS_H}
+        await _screenshot_html(
+            html, VIDEO_CANVAS_W, VIDEO_CANVAS_H, path=chrome_png, omit_background=True
         )
-        try:
-            await page.set_content(html, wait_until="networkidle", timeout=20000)
-            await page.screenshot(path=chrome_png, omit_background=True)
-        finally:
-            await page.close()
         _log_rss("chrome_png_rendered")
         # Force Chromium's renderer to actually release pages/buffers before
         # ffmpeg starts its own allocations, rather than letting Python's GC
@@ -558,12 +606,7 @@ async def render_breaking_image_video(req: BreakingImageVideoRequest):
             source=req.source,
             date_text=req.date_text or default_date_text(),
         )
-        page = await _browser.new_page(viewport={"width": canvas, "height": canvas})
-        try:
-            await page.set_content(html, wait_until="networkidle", timeout=20000)
-            await page.screenshot(path=chrome_png, omit_background=True)
-        finally:
-            await page.close()
+        await _screenshot_html(html, canvas, canvas, path=chrome_png, omit_background=True)
         _log_rss("chrome_png_rendered")
         gc.collect()
 
