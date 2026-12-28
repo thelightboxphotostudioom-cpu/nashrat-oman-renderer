@@ -349,7 +349,8 @@ async def library_image(req: LibraryRequest):
     topic, mime = "plain", "image/jpeg"
     data = None
     if not library.is_sensitive(req.headline, req.summary or ""):
-        data = await genimage.generate(req.headline, req.summary or "") if authorised else None
+        data = await genimage.generate(
+            req.headline, req.summary or "", library.pick_topic(req.headline, req.summary or "")) if authorised else None
         if data:
             topic, mime = "generated", genimage.mime(data)
         else:
