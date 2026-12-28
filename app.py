@@ -18,6 +18,7 @@ from jinja2 import Environment, FileSystemLoader
 from playwright.async_api import async_playwright
 from pydantic import BaseModel, Field
 
+import genimage
 import library
 
 BUILD_VERSION = os.environ.get("RENDER_GIT_COMMIT", "local-dev")[:12]
@@ -333,6 +334,7 @@ def _is_vip(req) -> bool:
 class LibraryRequest(BaseModel):
     headline: str
     summary: str | None = None
+    token: str | None = None
 
 
 @app.post("/library-image")
@@ -342,14 +344,23 @@ async def library_image(req: LibraryRequest):
     The response mirrors Gemini's interactions shape, so the n8n node that
     follows ("Prepare Base Image") works unchanged.
     """
-    topic = library.pick_topic(req.headline, req.summary or "")
-    data = library.load(topic, req.headline) if topic != "plain" else None
+    # Generation uses the owner's daily allocation, so only our own workflow may trigger it.
+    authorised = not RENDER_TOKEN or req.token == RENDER_TOKEN
+    topic, mime = "plain", "image/jpeg"
+    data = None
+    if not library.is_sensitive(req.headline, req.summary or ""):
+        data = await genimage.generate(req.headline, req.summary or "") if authorised else None
+        if data:
+            topic, mime = "generated", genimage.mime(data)
+        else:
+            topic = library.pick_topic(req.headline, req.summary or "")
+            data = library.load(topic, req.headline) if topic != "plain" else None
     if data is None:
         # Navy placeholder keeps the downstream flow alive; the render request
         # drops it and uses the template's own background.
         topic, data = "plain", library.load("_plain")
     return {"library_topic": topic,
-            "steps": [{"content": [{"type": "image", "mime_type": "image/jpeg", "data": data}]}]}
+            "steps": [{"content": [{"type": "image", "mime_type": mime, "data": data}]}]}
 
 
 @app.post("/render")

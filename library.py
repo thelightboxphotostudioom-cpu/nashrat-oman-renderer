@@ -52,9 +52,13 @@ def _hits(words, text: str) -> int:
     return sum(bool(re.search(rf" (?:[وفبكل])?{re.escape(_norm(w).strip())} ", text)) for w in words)
 
 
+def is_sensitive(headline: str, summary: str = "") -> bool:
+    return bool(_hits(SENSITIVE, _norm(headline)) or _hits(SENSITIVE, _norm(summary)))
+
+
 def pick_topic(headline: str, summary: str = "") -> str:
     head, body = _norm(headline), _norm(summary)
-    if _hits(SENSITIVE, head) or _hits(SENSITIVE, body):
+    if is_sensitive(headline, summary):
         return "plain"
     best, score = "plain", 1  # one passing mention in the summary is not enough
     for topic, words in TOPICS.items():
